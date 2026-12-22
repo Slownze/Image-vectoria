@@ -647,8 +647,8 @@ function traceContours(mask: Uint8Array, w: number, h: number): Point[][] {
           addSeg(tx, ty, rx, ry);
           break;
         case 5:
-          addSeg(lx, ly, tx, ty);
-          addSeg(rx, ry, bx, by);
+          addSeg(tx, ty, lx, ly);
+          addSeg(bx, by, rx, ry);
           break;
         case 6:
           addSeg(tx, ty, bx, by);
@@ -663,8 +663,8 @@ function traceContours(mask: Uint8Array, w: number, h: number): Point[][] {
           addSeg(bx, by, tx, ty);
           break;
         case 10:
-          addSeg(tx, ty, rx, ry);
-          addSeg(bx, by, lx, ly);
+          addSeg(rx, ry, tx, ty);
+          addSeg(lx, ly, bx, by);
           break;
         case 11:
           addSeg(rx, ry, tx, ty);
@@ -883,6 +883,8 @@ export function vectorizeImage(image: HTMLImageElement, params: VectorizeParams)
 
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, w, h);
   ctx.drawImage(image, 0, 0, w, h);
   const raw = ctx.getImageData(0, 0, w, h).data;
   const originalUrl = rgbaToDataUrl(raw, w, h);

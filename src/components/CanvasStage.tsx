@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Columns2, Eye, Maximize2, Upload, ZoomIn, ZoomOut } from 'lucide-react';
 import type { PipelineStage, VectorizeResult } from '../engine/vectorizer';
 
@@ -41,6 +41,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const [isDraggingPan, setIsDraggingPan] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const panStart = useRef({ x: 0, y: 0, ox: 0, oy: 0 });
+  const containerRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
 
   const svgDataUrl = useMemo(() => {
@@ -80,16 +81,22 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     setIsDraggingPan(false);
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!e.ctrlKey && !e.metaKey) return;
-    e.preventDefault();
-    const delta = e.deltaY > 0 ? -0.2 : 0.2;
-    setZoom((z) => {
-      const next = Math.max(0.5, Math.min(6, +(z + delta).toFixed(2)));
-      if (next <= 1) setPan({ x: 0, y: 0 });
-      return next;
-    });
-  };
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const delta = e.deltaY > 0 ? -0.2 : 0.2;
+      setZoom((z) => {
+        const next = Math.max(0.5, Math.min(6, +(z + delta).toFixed(2)));
+        if (next <= 1) setPan({ x: 0, y: 0 });
+        return next;
+      });
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onNativeWheel);
+  }, []);
 
   const handleSplitMove = (clientX: number) => {
     if (!frameRef.current) return;
@@ -122,11 +129,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
   return (
     <div
+      ref={containerRef}
       className="relative flex flex-1 flex-col min-h-0 canvas-grid-bg overflow-hidden select-none"
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      onWheel={handleWheel}
     >
       {/* Canvas Toolbar */}
       <div className="flex items-center justify-between gap-3 px-4 py-2 border-b border-white/8 bg-[#121419]/90 backdrop-blur-sm z-10">
