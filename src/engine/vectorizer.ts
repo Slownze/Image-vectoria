@@ -11,7 +11,7 @@ export interface VectorizeParams {
   colors: number;
   /** Edge-preserving bilateral filter strength (0..100) */
   smoothness: number;
-  /** Painterly Kuwahara radius (0..3), ideal for Photo posterization */
+  /** Painterly Kuwahara radius (0..3), optional stylized effect */
   kuwaharaRadius: number;
   /** Contrast boost before quantization (0..100) */
   contrast: number;
@@ -19,7 +19,7 @@ export interface VectorizeParams {
   edgeThreshold: number;
   /** XDoG sharpness / ink weight (0..100) */
   edgeStrength: number;
-  /** RDP polygon simplification tolerance (0.3..3.5) */
+  /** Base RDP polygon simplification tolerance (0.3..3.5) */
   simplify: number;
   /** Minimum closed contour area in px² (Clean SOP equivalent) */
   minArea: number;
@@ -54,37 +54,37 @@ export interface VectorizeResult {
 export const PRESET_PARAMS: Record<VectorMode, VectorizeParams> = {
   photo: {
     mode: 'photo',
-    outputStyle: 'color',
-    resolution: 480,
-    colors: 16,
-    smoothness: 60,
-    kuwaharaRadius: 2,
-    contrast: 16,
-    edgeThreshold: 48,
-    edgeStrength: 35,
-    simplify: 1.0,
-    minArea: 14,
-    curveSmooth: 0.72,
-    cornerAngle: 115,
+    outputStyle: 'color-ink',
+    resolution: 520,
+    colors: 20,
+    smoothness: 38,
+    kuwaharaRadius: 0,
+    contrast: 14,
+    edgeThreshold: 54,
+    edgeStrength: 42,
+    simplify: 0.8,
+    minArea: 8,
+    curveSmooth: 0.68,
+    cornerAngle: 95,
     gapSeal: true,
-    inkColor: '#171514',
+    inkColor: '#181615',
   },
   drawing: {
     mode: 'drawing',
     outputStyle: 'color-ink',
-    resolution: 560,
-    colors: 12,
-    smoothness: 28,
+    resolution: 600,
+    colors: 14,
+    smoothness: 18,
     kuwaharaRadius: 0,
-    contrast: 26,
-    edgeThreshold: 56,
-    edgeStrength: 78,
-    simplify: 0.75,
-    minArea: 5,
-    curveSmooth: 0.65,
-    cornerAngle: 72,
+    contrast: 22,
+    edgeThreshold: 62,
+    edgeStrength: 82,
+    simplify: 0.65,
+    minArea: 4,
+    curveSmooth: 0.62,
+    cornerAngle: 68,
     gapSeal: true,
-    inkColor: '#14151A',
+    inkColor: '#131419',
   },
 };
 
@@ -108,6 +108,75 @@ function round1(v: number): number {
   return Math.round(v * 10) / 10;
 }
 
+/** Deterministic PRNG (Mulberry32) so slider tweaks never cause flickering palettes */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Fast sRGB -> linear lookup table (0..255 -> 0..1) */
+const SRGB_TO_LINEAR = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const c = i / 255;
+  SRGB_TO_LINEAR[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+/**
+ * Exact sRGB (0..255) -> OKLab (L, a, b) conversion (Björn Ottosson).
+ * Perceptually uniform Euclidean distance keeps skin, clothing, shadows,
+ * and backgrounds cleanly separated during quantization.
+ */
+function rgbBytesToOklab(r: number, g: number, b: number): [number, number, number] {
+  const lr = SRGB_TO_LINEAR[r];
+  const lg = SRGB_TO_LINEAR[g];
+  const lb = SRGB_TO_LINEAR[b];
+
+  const l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
+  const m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
+  const s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+
+  const l_ = Math.cbrt(l);
+  const m_ = Math.cbrt(m);
+  const s_ = Math.cbrt(s);
+
+  return [
+    0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+    1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+    0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+  ];
+}
+
+function oklabToRgbBytes(L: number, a: number, b: number): [number, number, number] {
+  const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+
+  const l = l_ * l_ * l_;
+  const m = m_ * m_ * m_;
+  const s = s_ * s_ * s_;
+
+  const lr = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+  const lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+  const lb = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+
+  const toSrgb = (c: number) => {
+    const v = c <= 0 ? 0 : c >= 1 ? 1 : c;
+    return v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+  };
+
+  return [
+    clampByte(Math.round(toSrgb(lr) * 255)),
+    clampByte(Math.round(toSrgb(lg) * 255)),
+    clampByte(Math.round(toSrgb(lb) * 255)),
+  ];
+}
+
 /**
  * Compute working canvas dimensions preserving aspect ratio
  * (equivalent to TouchDesigner Fit TOP)
@@ -125,7 +194,7 @@ function getWorkingSize(imgW: number, imgH: number, maxDim: number): { w: number
  */
 function applyLevelAndSaturation(src: Uint8ClampedArray, contrastAmount: number, saturationBoost: number): Uint8ClampedArray {
   const out = new Uint8ClampedArray(src.length);
-  const cFactor = 1 + (contrastAmount / 100) * 0.75;
+  const cFactor = 1 + (contrastAmount / 100) * 0.65;
   const sFactor = 1 + saturationBoost;
 
   for (let i = 0; i < src.length; i += 4) {
@@ -147,16 +216,14 @@ function applyLevelAndSaturation(src: Uint8ClampedArray, contrastAmount: number,
 }
 
 /**
- * Fast GLSL-style Kuwahara Filter TOP:
- * Splits pixel neighborhood into 4 quadrants, picks lowest variance quadrant
- * so gradients become painterly flat regions while preserving crisp borders.
+ * Fast GLSL-style Kuwahara Filter TOP (optional painterly effect):
+ * Splits pixel neighborhood into 4 quadrants, picks lowest variance quadrant.
  */
 function applyKuwahara(src: Uint8ClampedArray, w: number, h: number, radius: number): Uint8ClampedArray {
   if (radius <= 0) return src;
   const r = Math.min(3, Math.round(radius));
   const out = new Uint8ClampedArray(src.length);
 
-  // Precompute luminance once for variance speed
   const luma = new Float32Array(w * h);
   for (let i = 0, p = 0; i < src.length; i += 4, p++) {
     luma[p] = 0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2];
@@ -227,15 +294,14 @@ function applyKuwahara(src: Uint8ClampedArray, w: number, h: number, radius: num
 
 /**
  * Edge-preserving Bilateral Filter with color-range LUT.
- * Smooths skin, noise, and JPEG artifacts without melting cel-shaded outlines.
+ * Smooths skin, noise, and JPEG artifacts without melting silhouettes or lineart.
  */
 function applyBilateral(src: Uint8ClampedArray, w: number, h: number, strength: number): Uint8ClampedArray {
   if (strength <= 0) return src;
-  const radius = strength > 55 ? 2 : 1;
-  const sigmaColor = 14 + (strength / 100) * 42;
+  const radius = strength > 65 ? 2 : 1;
+  const sigmaColor = 10 + (strength / 100) * 34;
   const inv2SigmaC2 = 1 / (2 * sigmaColor * sigmaColor);
 
-  // Precompute range weight LUT for summed squared RGB delta
   const maxSqDist = 3 * 255 * 255;
   const lutLen = Math.ceil(maxSqDist / 16) + 1;
   const rangeLut = new Float32Array(lutLen);
@@ -295,7 +361,7 @@ function applyBilateral(src: Uint8ClampedArray, w: number, h: number, strength: 
 }
 
 /**
- * Separable Gaussian blur for float luminance field (used by XDoG).
+ * Separable Gaussian blur for float scalar field (used by XDoG).
  */
 function gaussianBlur1D(src: Float32Array, w: number, h: number, sigma: number): Float32Array {
   const radius = Math.max(1, Math.ceil(sigma * 2.2));
@@ -337,16 +403,85 @@ function gaussianBlur1D(src: Float32Array, w: number, h: number, sigma: number):
 }
 
 /**
- * XDoG (eXtended Difference of Gaussians) + Sobel ink detector:
- * Produces clean single-line ink contours instead of Edge TOP's double outlines.
+ * Compute structural gradient magnitude across RGB channels (0..~1)
+ * so equal-luminance color silhouettes (e.g. red scarf on blue sky) are preserved.
  */
-function extractInkMask(
+function computeColorGradient(rgba: Uint8ClampedArray, w: number, h: number): Float32Array {
+  const grad = new Float32Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idxL = (y * w + x - 1) * 4;
+      const idxR = (y * w + x + 1) * 4;
+      const idxU = ((y - 1) * w + x) * 4;
+      const idxD = ((y + 1) * w + x) * 4;
+
+      const drx = (rgba[idxR] - rgba[idxL]) / 255;
+      const dgx = (rgba[idxR + 1] - rgba[idxL + 1]) / 255;
+      const dbx = (rgba[idxR + 2] - rgba[idxL + 2]) / 255;
+
+      const dry = (rgba[idxD] - rgba[idxU]) / 255;
+      const dgy = (rgba[idxD + 1] - rgba[idxU + 1]) / 255;
+      const dby = (rgba[idxD + 2] - rgba[idxU + 2]) / 255;
+
+      const gR = Math.hypot(drx, dry);
+      const gG = Math.hypot(dgx, dgy);
+      const gB = Math.hypot(dbx, dby);
+      grad[y * w + x] = Math.max(gR, gG, gB);
+    }
+  }
+  return grad;
+}
+
+/**
+ * Subtle directional gap-bridging for thin lineart without thickening solid blobs.
+ * Fills a pixel only if ink appears on opposite sides along an axis.
+ */
+function bridgeThinInkGaps(mask: Uint8Array, w: number, h: number): Uint8Array {
+  const out = new Uint8Array(mask);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const idx = row + x;
+      if (mask[idx] === 1) continue;
+      const n = mask[idx - w];
+      const s = mask[idx + w];
+      const l = mask[idx - 1];
+      const r = mask[idx + 1];
+      const nw = mask[idx - w - 1];
+      const ne = mask[idx - w + 1];
+      const sw = mask[idx + w - 1];
+      const se = mask[idx + w + 1];
+
+      // Only bridge 1-pixel breaks directly connecting two endpoints
+      if (
+        (n && s && !l && !r) ||
+        (l && r && !n && !s) ||
+        (nw && se && !ne && !sw && !n && !s && !l && !r) ||
+        (ne && sw && !nw && !se && !n && !s && !l && !r)
+      ) {
+        out[idx] = 1;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Zero-centered XDoG (Difference of Gaussians) + RGB Chroma Sobel ink extractor.
+ *
+ * Key structural fixes vs naive Edge TOP / old formula:
+ * - Runs on the sharp pre-Kuwahara luminance & RGB so hands, eyes, and limbs survive.
+ * - Zero-centered: diff = g1 - g2 (flat gray/black/white areas ALWAYS yield diff = 0 -> no false blobs).
+ * - Multi-channel Sobel catches colored silhouettes even when luminance is identical.
+ */
+export function extractInkMask(
   rgba: Uint8ClampedArray,
   w: number,
   h: number,
   threshold: number,
   strength: number,
   mode: VectorMode,
+  colorGrad?: Float32Array,
 ): { mask: Uint8Array; preview: Uint8ClampedArray } {
   const n = w * h;
   const luma = new Float32Array(n);
@@ -354,163 +489,221 @@ function extractInkMask(
     luma[p] = (0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]) / 255;
   }
 
-  const sigma = mode === 'drawing' ? 0.8 : 1.0;
+  const sigma = mode === 'drawing' ? 0.72 : 0.95;
   const g1 = gaussianBlur1D(luma, w, h, sigma);
   const g2 = gaussianBlur1D(luma, w, h, sigma * 1.65);
 
-  const pGain = mode === 'drawing' ? 18 + (strength / 100) * 28 : 10 + (strength / 100) * 22;
-  const epsilon = 0.015 + ((100 - threshold) / 100) * 0.085;
-  const sobelLimit = 0.16 + ((100 - threshold) / 100) * 0.42;
+  // Zero-centered dark-ridge threshold: higher slider `threshold` => more sensitive lines
+  const sens = Math.max(0, Math.min(100, threshold)) / 100;
+  const strengthNorm = Math.max(0, Math.min(100, strength)) / 100;
 
-  const mask = new Uint8Array(n);
-  const preview = new Uint8ClampedArray(n * 4);
+  // On flat surfaces diff === 0, so negative epsilon guarantees ZERO false fill on flat regions
+  const dogEpsilon =
+    mode === 'drawing'
+      ? 0.008 + (1 - sens) * 0.036 - strengthNorm * 0.003
+      : 0.014 + (1 - sens) * 0.044 - strengthNorm * 0.004;
+  const clampedEps = Math.max(0.004, dogEpsilon);
+
+  // Chroma Sobel threshold catches color-only silhouette transitions
+  const chromaLimit =
+    mode === 'drawing'
+      ? 0.22 + (1 - sens) * 0.34
+      : 0.24 + (1 - sens) * 0.36;
+
+  // Luma Sobel threshold catches sharp light-to-dark silhouette edges
+  const lumaSobelLimit =
+    mode === 'drawing'
+      ? 0.36 + (1 - sens) * 0.55
+      : 0.42 + (1 - sens) * 0.58;
+
+  const grad = colorGrad || computeColorGradient(rgba, w, h);
+  let mask: Uint8Array = new Uint8Array(n);
 
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const idx = y * w + x;
-      const dog = (1 + pGain) * g1[idx] - pGain * g2[idx];
-      let isInk = dog < 1 - epsilon;
+      // Dark ridge detector: positive when neighborhood is brighter than center
+      const diff = g1[idx] - g2[idx];
+      let isInk = diff < -clampedEps;
 
-      // Reinforce crisp boundaries with Sobel magnitude in Drawing mode
+      // Reinforce sharp structural silhouettes with Luma + RGB Chroma gradients
       if (!isInk && x > 0 && x < w - 1 && y > 0 && y < h - 1) {
-        const gx =
-          -g1[(y - 1) * w + (x - 1)] +
-          g1[(y - 1) * w + (x + 1)] -
-          2 * g1[y * w + (x - 1)] +
-          2 * g1[y * w + (x + 1)] -
-          g1[(y + 1) * w + (x - 1)] +
-          g1[(y + 1) * w + (x + 1)];
-        const gy =
-          -g1[(y - 1) * w + (x - 1)] -
-          2 * g1[(y - 1) * w + x] -
-          g1[(y - 1) * w + (x + 1)] +
-          g1[(y + 1) * w + (x - 1)] +
-          2 * g1[(y + 1) * w + x] +
-          g1[(y + 1) * w + (x + 1)];
-        const mag = Math.hypot(gx, gy);
-        if (mag > sobelLimit) {
+        if (grad[idx] > chromaLimit) {
           isInk = true;
+        } else {
+          const gx =
+            -g1[(y - 1) * w + (x - 1)] +
+            g1[(y - 1) * w + (x + 1)] -
+            2 * g1[y * w + (x - 1)] +
+            2 * g1[y * w + (x + 1)] -
+            g1[(y + 1) * w + (x - 1)] +
+            g1[(y + 1) * w + (x + 1)];
+          const gy =
+            -g1[(y - 1) * w + (x - 1)] -
+            2 * g1[(y - 1) * w + x] -
+            g1[(y - 1) * w + (x + 1)] +
+            g1[(y + 1) * w + (x - 1)] +
+            2 * g1[(y + 1) * w + x] +
+            g1[(y + 1) * w + (x + 1)];
+          if (Math.hypot(gx, gy) > lumaSobelLimit) {
+            isInk = true;
+          }
         }
       }
 
-      // Guard against solid dark fill swallowing shadows in Photo mode
-      if (isInk && mode === 'photo' && luma[idx] < 0.08) {
-        isInk = false;
-      }
-
-      const v = isInk ? 1 : 0;
-      mask[idx] = v;
-
-      const pv = isInk ? 20 : 244;
-      const pi = idx * 4;
-      preview[pi] = pv;
-      preview[pi + 1] = pv;
-      preview[pi + 2] = pv;
-      preview[pi + 3] = 255;
+      mask[idx] = isInk ? 1 : 0;
     }
+  }
+
+  // Reconnect tiny 1px broken line segments in Drawing/Anime mode
+  if (mode === 'drawing' && strength > 25) {
+    mask = bridgeThinInkGaps(mask, w, h);
+  }
+
+  const preview = new Uint8ClampedArray(n * 4);
+  for (let idx = 0; idx < n; idx++) {
+    const pv = mask[idx] === 1 ? 20 : 244;
+    const pi = idx * 4;
+    preview[pi] = pv;
+    preview[pi + 1] = pv;
+    preview[pi + 2] = pv;
+    preview[pi + 3] = 255;
   }
 
   return { mask, preview };
 }
 
 /**
- * Perceptual color distance squared (emphasizes luminance + strong chroma shifts)
+ * Edge-Aware OKLab K-Means++ Color Quantization.
+ * - Uses perceptually uniform OKLab Euclidean distance (faster & far more accurate than RGB).
+ * - True deterministic D²-weighted K-Means++ seeding prevents 1 noisy highlight pixel
+ *   from stealing a palette slot away from skin, clothing, or hair.
+ * - Edge-aware sampling gives structural boundary regions higher representation.
+ * - Cleans isolated flat-area speckles while protecting thin high-gradient details.
  */
-function colorDistSq(
-  r1: number,
-  g1: number,
-  b1: number,
-  r2: number,
-  g2: number,
-  b2: number,
-): number {
-  const dr = r1 - r2;
-  const dg = g1 - g2;
-  const db = b1 - b2;
-  const rMean = 0.5 * (r1 + r2);
-  return (2 + rMean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rMean) / 256) * db * db;
-}
-
-/**
- * Deterministic K-Means++ Color Quantization (Lookup TOP equivalent upgraded to adaptive palette)
- */
-function quantizeColors(
+export function quantizeColors(
   rgba: Uint8ClampedArray,
   w: number,
   h: number,
   kTarget: number,
+  colorGrad?: Float32Array,
 ): { labels: Uint8Array; palette: Array<[number, number, number]>; preview: Uint8ClampedArray } {
   const totalPixels = w * h;
   const k = Math.max(2, Math.min(36, kTarget));
+  const grad = colorGrad || computeColorGradient(rgba, w, h);
 
-  // Subsample evenly for fast deterministic centroid clustering
-  const stride = Math.max(1, Math.floor(totalPixels / 11000));
-  const sampleCount = Math.ceil(totalPixels / stride);
-  const sR = new Float32Array(sampleCount);
-  const sG = new Float32Array(sampleCount);
-  const sB = new Float32Array(sampleCount);
-  let sc = 0;
-  for (let p = 0; p < totalPixels; p += stride) {
+  // Convert full image to OKLab once (fast, 3 floats per pixel)
+  const labL = new Float32Array(totalPixels);
+  const labA = new Float32Array(totalPixels);
+  const labB = new Float32Array(totalPixels);
+  for (let p = 0; p < totalPixels; p++) {
     const i = p * 4;
-    sR[sc] = rgba[i];
-    sG[sc] = rgba[i + 1];
-    sB[sc] = rgba[i + 2];
-    sc++;
+    const [L, a, b] = rgbBytesToOklab(rgba[i], rgba[i + 1], rgba[i + 2]);
+    labL[p] = L;
+    labA[p] = a;
+    labB[p] = b;
   }
 
-  // Deterministic farthest-point K-Means++ initialization
-  const centroids: Array<[number, number, number]> = [];
-  // Seed with median-ish bright/dark average sample
-  let startIdx = Math.floor(sc / 2);
-  centroids.push([sR[startIdx], sG[startIdx], sB[startIdx]]);
+  // Build uniform + edge-aware sample set (~14k max samples)
+  const stride = Math.max(1, Math.floor(totalPixels / 12000));
+  const sampleIndices: number[] = [];
+  for (let p = 0; p < totalPixels; p += stride) {
+    sampleIndices.push(p);
+  }
+  // Oversample subtle structural boundaries so thin features (scarves, skin edges, hair) survive
+  const edgeStride = Math.max(1, Math.floor(stride * 0.6));
+  for (let p = 0; p < totalPixels; p += edgeStride) {
+    if (grad[p] > 0.14 && sampleIndices.length < 16500) {
+      sampleIndices.push(p);
+    }
+  }
+
+  const sc = sampleIndices.length;
+  const sL = new Float32Array(sc);
+  const sA = new Float32Array(sc);
+  const sB = new Float32Array(sc);
+  for (let i = 0; i < sc; i++) {
+    const p = sampleIndices[i];
+    sL[i] = labL[p];
+    sA[i] = labA[p];
+    sB[i] = labB[p];
+  }
+
+  // True deterministic D²-weighted K-Means++ initialization
+  const rand = mulberry32(421337 + k * 97);
+  const cL: number[] = [];
+  const cA: number[] = [];
+  const cB: number[] = [];
+
+  const firstIdx = Math.min(sc - 1, Math.floor(rand() * sc));
+  cL.push(sL[firstIdx]);
+  cA.push(sA[firstIdx]);
+  cB.push(sB[firstIdx]);
 
   const minDists = new Float32Array(sc).fill(Infinity);
   for (let c = 1; c < k; c++) {
-    const last = centroids[c - 1];
-    let bestIdx = 0;
-    let bestScore = -1;
+    const lastL = cL[c - 1];
+    const lastA = cA[c - 1];
+    const lastB = cB[c - 1];
+    let totalDist = 0;
 
     for (let i = 0; i < sc; i++) {
-      const d = colorDistSq(sR[i], sG[i], sB[i], last[0], last[1], last[2]);
+      const dL = sL[i] - lastL;
+      const dA = sA[i] - lastA;
+      const dB = sB[i] - lastB;
+      const d = dL * dL + dA * dA + dB * dB;
       if (d < minDists[i]) minDists[i] = d;
-      if (minDists[i] > bestScore) {
-        bestScore = minDists[i];
-        bestIdx = i;
+      totalDist += minDists[i];
+    }
+
+    if (totalDist <= 1e-6) break;
+
+    let target = rand() * totalDist;
+    let chosen = 0;
+    for (let i = 0; i < sc; i++) {
+      target -= minDists[i];
+      if (target <= 0) {
+        chosen = i;
+        break;
       }
     }
-    if (bestScore <= 1) break;
-    centroids.push([sR[bestIdx], sG[bestIdx], sB[bestIdx]]);
+    cL.push(sL[chosen]);
+    cA.push(sA[chosen]);
+    cB.push(sB[chosen]);
   }
 
-  const realK = centroids.length;
-  const sumR = new Float64Array(realK);
-  const sumG = new Float64Array(realK);
+  const realK = cL.length;
+  const sumL = new Float64Array(realK);
+  const sumA = new Float64Array(realK);
   const sumB = new Float64Array(realK);
   const counts = new Int32Array(realK);
 
-  // Lloyd refinement iterations on samples
-  const maxIter = 9;
+  // Lloyd refinement in OKLab (16 max iterations for tight convergence)
+  const maxIter = 16;
   for (let iter = 0; iter < maxIter; iter++) {
-    sumR.fill(0);
-    sumG.fill(0);
+    sumL.fill(0);
+    sumA.fill(0);
     sumB.fill(0);
     counts.fill(0);
 
     for (let i = 0; i < sc; i++) {
-      const r = sR[i];
-      const g = sG[i];
+      const L = sL[i];
+      const a = sA[i];
       const b = sB[i];
       let bestC = 0;
       let bestD = Infinity;
       for (let c = 0; c < realK; c++) {
-        const d = colorDistSq(r, g, b, centroids[c][0], centroids[c][1], centroids[c][2]);
+        const dL = L - cL[c];
+        const dA = a - cA[c];
+        const dB = b - cB[c];
+        const d = dL * dL + dA * dA + dB * dB;
         if (d < bestD) {
           bestD = d;
           bestC = c;
         }
       }
-      sumR[bestC] += r;
-      sumG[bestC] += g;
+      sumL[bestC] += L;
+      sumA[bestC] += a;
       sumB[bestC] += b;
       counts[bestC]++;
     }
@@ -518,28 +711,38 @@ function quantizeColors(
     let maxShift = 0;
     for (let c = 0; c < realK; c++) {
       if (counts[c] > 0) {
-        const nr = sumR[c] / counts[c];
-        const ng = sumG[c] / counts[c];
-        const nb = sumB[c] / counts[c];
-        const shift = Math.abs(nr - centroids[c][0]) + Math.abs(ng - centroids[c][1]) + Math.abs(nb - centroids[c][2]);
+        const nL = sumL[c] / counts[c];
+        const nA = sumA[c] / counts[c];
+        const nB = sumB[c] / counts[c];
+        const shift = Math.abs(nL - cL[c]) + Math.abs(nA - cA[c]) + Math.abs(nB - cB[c]);
         if (shift > maxShift) maxShift = shift;
-        centroids[c] = [nr, ng, nb];
+        cL[c] = nL;
+        cA[c] = nA;
+        cB[c] = nB;
       }
     }
-    if (maxShift < 1.2) break;
+    if (maxShift < 0.0025) break;
   }
 
-  // Assign every pixel to nearest centroid
+  // Convert final centroids back to sRGB bytes
+  const palette: Array<[number, number, number]> = [];
+  for (let c = 0; c < realK; c++) {
+    palette.push(oklabToRgbBytes(cL[c], cA[c], cB[c]));
+  }
+
+  // Assign every pixel in OKLab
   const labels = new Uint8Array(totalPixels);
   for (let p = 0; p < totalPixels; p++) {
-    const i = p * 4;
-    const r = rgba[i];
-    const g = rgba[i + 1];
-    const b = rgba[i + 2];
+    const L = labL[p];
+    const a = labA[p];
+    const b = labB[p];
     let bestC = 0;
     let bestD = Infinity;
     for (let c = 0; c < realK; c++) {
-      const d = colorDistSq(r, g, b, centroids[c][0], centroids[c][1], centroids[c][2]);
+      const dL = L - cL[c];
+      const dA = a - cA[c];
+      const dB = b - cB[c];
+      const d = dL * dL + dA * dA + dB * dB;
       if (d < bestD) {
         bestD = d;
         bestC = c;
@@ -548,45 +751,59 @@ function quantizeColors(
     labels[p] = bestC;
   }
 
-  // Light 3x3 majority-vote speckle cleanup (Clean SOP equivalent)
-  const cleaned = new Uint8Array(labels);
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      const center = labels[row + x];
-      const n0 = labels[row - w + x];
-      const n1 = labels[row + w + x];
-      const n2 = labels[row + x - 1];
-      const n3 = labels[row + x + 1];
-      if (n0 !== center && n1 !== center && n2 !== center && n3 !== center) {
-        // Isolated 1-pixel noise speck: replace with dominant neighbor
-        if (n0 === n1 || n0 === n2 || n0 === n3) cleaned[row + x] = n0;
-        else if (n1 === n2 || n1 === n3) cleaned[row + x] = n1;
-        else if (n2 === n3) cleaned[row + x] = n2;
-        else cleaned[row + x] = n0;
+  // 2-pass edge-aware speckle cleanup: eliminates flat-area noise without erasing thin eyes/fingers/lines
+  let curr = labels;
+  for (let pass = 0; pass < 2; pass++) {
+    const next = new Uint8Array(curr);
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const idx = row + x;
+        const center = curr[idx];
+        const n0 = curr[idx - w];
+        const n1 = curr[idx + w];
+        const n2 = curr[idx - 1];
+        const n3 = curr[idx + 1];
+
+        let sameCount = 0;
+        if (n0 === center) sameCount++;
+        if (n1 === center) sameCount++;
+        if (n2 === center) sameCount++;
+        if (n3 === center) sameCount++;
+
+        // Isolated pixel (0 cardinal neighbors) or flat-region speckle (1 neighbor & low structural edge)
+        const isNoise = sameCount === 0 || (sameCount === 1 && pass === 0 && grad[idx] < 0.16);
+        if (isNoise) {
+          // Pick dominant cardinal neighbor
+          if (n0 === n1 || n0 === n2 || n0 === n3) next[idx] = n0;
+          else if (n1 === n2 || n1 === n3) next[idx] = n1;
+          else if (n2 === n3) next[idx] = n2;
+          else if (sameCount === 0) next[idx] = n0;
+        }
       }
     }
+    curr = next;
   }
 
   // Build preview image
   const preview = new Uint8ClampedArray(rgba.length);
   for (let p = 0; p < totalPixels; p++) {
-    const c = centroids[cleaned[p]];
+    const c = palette[curr[p]];
     const i = p * 4;
-    preview[i] = Math.round(c[0]);
-    preview[i + 1] = Math.round(c[1]);
-    preview[i + 2] = Math.round(c[2]);
+    preview[i] = c[0];
+    preview[i + 1] = c[1];
+    preview[i + 2] = c[2];
     preview[i + 3] = 255;
   }
 
-  return { labels: cleaned, palette: centroids, preview };
+  return { labels: curr, palette, preview };
 }
 
 /**
  * Exact closed-loop Marching Squares contour extractor on a 1px zero-padded binary mask.
  * Uses doubled integer coordinates for edge midpoints so chaining has zero floating-point gaps.
  */
-function traceContours(mask: Uint8Array, w: number, h: number): Point[][] {
+export function traceContours(mask: Uint8Array, w: number, h: number): Point[][] {
   const pw = w + 2;
   const ph = h + 2;
   const padded = new Uint8Array(pw * ph);
@@ -599,7 +816,6 @@ function traceContours(mask: Uint8Array, w: number, h: number): Point[][] {
   }
 
   const stride = pw * 2 + 2;
-  // Adjacency map: startKey -> list of endKeys
   const edges = new Map<number, number[]>();
 
   const addSeg = (x1: number, y1: number, x2: number, y2: number) => {
@@ -610,9 +826,6 @@ function traceContours(mask: Uint8Array, w: number, h: number): Point[][] {
     else edges.set(k1, [k2]);
   };
 
-  // Consistent winding keeping foreground on the right of each directed segment:
-  // Edges in doubled cell coordinates:
-  // Top = (2x+1, 2y), Right = (2x+2, 2y+1), Bottom = (2x+1, 2y+2), Left = (2x, 2y+1)
   for (let y = 0; y < ph - 1; y++) {
     const r0 = y * pw;
     const r1 = (y + 1) * pw;
@@ -731,16 +944,41 @@ function polygonArea(pts: Point[]): number {
 }
 
 /**
- * Ramer-Douglas-Peucker simplification for closed polygons
+ * Curvature-adaptive Ramer-Douglas-Peucker simplification for closed polygons.
+ * Uses stricter tolerance at sharp bends/articulations (wrists, elbows, chin, hands, eyes)
+ * and fuller simplification along straight/flat stretches.
  */
-function simplifyClosedPolygon(pts: Point[], epsilon: number): Point[] {
-  if (pts.length <= 5 || epsilon <= 0.05) return pts;
+export function simplifyClosedPolygon(pts: Point[], epsilon: number): Point[] {
+  const n = pts.length;
+  if (n <= 5 || epsilon <= 0.05) return pts;
+
+  // Measure local curvature on a 2-step chord to ignore 1px staircase jitter
+  const highCurv = new Uint8Array(n);
+  const step = Math.min(3, Math.max(1, Math.floor(n / 12)));
+  for (let i = 0; i < n; i++) {
+    const prev = pts[(i - step + n) % n];
+    const curr = pts[i];
+    const next = pts[(i + step) % n];
+    const v1x = curr.x - prev.x;
+    const v1y = curr.y - prev.y;
+    const v2x = next.x - curr.x;
+    const v2y = next.y - curr.y;
+    const l1 = Math.hypot(v1x, v1y);
+    const l2 = Math.hypot(v2x, v2y);
+    if (l1 > 0 && l2 > 0) {
+      const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+      // Turn > ~38 degrees marks a structurally important bend/joint
+      if (dot < 0.78) {
+        highCurv[i] = 1;
+      }
+    }
+  }
 
   // Split closed loop at farthest point from index 0
   let maxDist = -1;
   let splitIdx = 0;
   const p0 = pts[0];
-  for (let i = 1; i < pts.length; i++) {
+  for (let i = 1; i < n; i++) {
     const d = (pts[i].x - p0.x) ** 2 + (pts[i].y - p0.y) ** 2;
     if (d > maxDist) {
       maxDist = d;
@@ -748,42 +986,58 @@ function simplifyClosedPolygon(pts: Point[], epsilon: number): Point[] {
     }
   }
 
-  const rdp = (arr: Point[], eps: number): Point[] => {
-    if (arr.length <= 2) return arr;
-    let dMax = 0;
-    let idx = 0;
-    const a = arr[0];
-    const b = arr[arr.length - 1];
+  const rdp = (start: number, end: number, isWrapped: boolean): number[] => {
+    const count = isWrapped ? n - start + end + 1 : end - start + 1;
+    if (count <= 2) {
+      return isWrapped ? [start, end] : [start, end];
+    }
+
+    const a = pts[start];
+    const b = pts[end];
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const lenSq = dx * dx + dy * dy;
 
-    for (let i = 1; i < arr.length - 1; i++) {
+    let dMax = 0;
+    let maxIdx = -1;
+    let maxEffRatio = 0;
+
+    for (let offset = 1; offset < count - 1; offset++) {
+      const idx = (start + offset) % n;
+      const p = pts[idx];
       let dist = 0;
       if (lenSq === 0) {
-        dist = Math.hypot(arr[i].x - a.x, arr[i].y - a.y);
+        dist = Math.hypot(p.x - a.x, p.y - a.y);
       } else {
-        const t = Math.max(0, Math.min(1, ((arr[i].x - a.x) * dx + (arr[i].y - a.y) * dy) / lenSq));
-        dist = Math.hypot(arr[i].x - (a.x + t * dx), arr[i].y - (a.y + t * dy));
+        const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+        dist = Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
       }
-      if (dist > dMax) {
+
+      // Reduce effective tolerance by 55% at high-curvature bends/joints
+      const localEps = highCurv[idx] ? epsilon * 0.45 : epsilon;
+      const ratio = dist / localEps;
+      if (ratio > maxEffRatio) {
+        maxEffRatio = ratio;
         dMax = dist;
-        idx = i;
+        maxIdx = idx;
       }
     }
 
-    if (dMax > eps) {
-      const left = rdp(arr.slice(0, idx + 1), eps);
-      const right = rdp(arr.slice(idx), eps);
+    if (maxEffRatio > 1 && maxIdx !== -1 && dMax > 0.05) {
+      const leftWrapped = isWrapped && maxIdx < start;
+      const rightWrapped = isWrapped && maxIdx >= start;
+      const left = rdp(start, maxIdx, leftWrapped);
+      const right = rdp(maxIdx, end, rightWrapped);
       return left.slice(0, -1).concat(right);
     }
-    return [a, b];
+
+    return [start, end];
   };
 
-  const part1 = rdp(pts.slice(0, splitIdx + 1), epsilon);
-  const part2 = rdp(pts.slice(splitIdx).concat([pts[0]]), epsilon);
-  const merged = part1.slice(0, -1).concat(part2.slice(0, -1));
-  return merged.length >= 3 ? merged : pts;
+  const part1 = rdp(0, splitIdx, false);
+  const part2 = rdp(splitIdx, 0, true);
+  const mergedIdx = part1.slice(0, -1).concat(part2.slice(0, -1));
+  return mergedIdx.length >= 3 ? mergedIdx.map((i) => pts[i]) : pts;
 }
 
 /**
@@ -817,7 +1071,6 @@ function buildSmoothClosedPath(pts: Point[], smoothFactor: number, cornerDeg: nu
     const l2 = Math.hypot(v2x, v2y);
     if (l1 > 0 && l2 > 0) {
       const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
-      // Small dot or negative dot means sharper corner turn
       if (dot < cornerCos) {
         isCorner[i] = true;
       }
@@ -855,24 +1108,46 @@ function buildSmoothClosedPath(pts: Point[], smoothFactor: number, cornerDeg: nu
   return { d: d + 'Z', nodes: n };
 }
 
-function rgbaToDataUrl(rgba: Uint8ClampedArray, w: number, h: number): string {
+export interface VectorizeRawOutput {
+  svg: string;
+  wireframeSvg: string;
+  width: number;
+  height: number;
+  pathCount: number;
+  nodeCount: number;
+  byteSize: number;
+  durationMs: number;
+  palette: string[];
+  hasTransparency: boolean;
+  filteredRgba: Uint8ClampedArray;
+  quantizedRgba: Uint8ClampedArray;
+  edgesRgba: Uint8ClampedArray;
+}
+
+export function rgbaToDataUrl(rgba: Uint8ClampedArray, w: number, h: number): string {
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d');
   if (!ctx) return '';
-  const imgData = new ImageData(new Uint8ClampedArray(rgba), w, h);
+  const safeCopy = new Uint8ClampedArray(rgba);
+  const imgData = new ImageData(safeCopy, w, h);
   ctx.putImageData(imgData, 0, 0);
   return canvas.toDataURL('image/png');
 }
 
 /**
- * Main vectorization pipeline executing the TouchDesigner-inspired TOP -> Trace SOP -> SVG chain.
+ * Draw source image to working size while keeping its real alpha channel intact.
  */
-export function vectorizeImage(image: HTMLImageElement, params: VectorizeParams): VectorizeResult {
-  const t0 = performance.now();
-  const { w, h } = getWorkingSize(image.naturalWidth || image.width, image.naturalHeight || image.height, params.resolution);
-
+export function extractImagePixels(
+  image: HTMLImageElement,
+  maxDim: number,
+): { raw: Uint8ClampedArray; w: number; h: number } {
+  const { w, h } = getWorkingSize(
+    image.naturalWidth || image.width,
+    image.naturalHeight || image.height,
+    maxDim,
+  );
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -880,51 +1155,124 @@ export function vectorizeImage(image: HTMLImageElement, params: VectorizeParams)
   if (!ctx) {
     throw new Error('Canvas 2D context unavailable');
   }
-
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, w, h);
+  ctx.clearRect(0, 0, w, h);
   ctx.drawImage(image, 0, 0, w, h);
-  const raw = ctx.getImageData(0, 0, w, h).data;
-  const originalUrl = rgbaToDataUrl(raw, w, h);
+  return { raw: ctx.getImageData(0, 0, w, h).data, w, h };
+}
 
-  // Stage 1: Level + Pre-Filter (Kuwahara + Bilateral TOP)
-  const satBoost = params.mode === 'drawing' ? 0.14 : 0.08;
-  let filtered = applyLevelAndSaturation(raw, params.contrast, satBoost);
-  if (params.kuwaharaRadius > 0 && params.outputStyle !== 'lineart') {
-    filtered = applyKuwahara(filtered, w, h, params.kuwaharaRadius);
+/**
+ * Pure, DOM-free vectorization pipeline safe to run inside a Web Worker.
+ *
+ * Structural order:
+ * 1. Detect real transparency (alpha) and composite RGB over white for clean edge math.
+ * 2. Compute structural gradient + zero-centered XDoG ink directly on sharp pre-Kuwahara input.
+ * 3. Smooth colors with Bilateral (+ optional Kuwahara) for clean regions.
+ * 4. Quantize in perceptual OKLab with edge-aware D²-weighted K-Means++.
+ * 5. Trace closed loops with curvature-adaptive RDP and corner-preserving Bézier curves.
+ */
+export function vectorizePixelData(
+  raw: Uint8ClampedArray,
+  w: number,
+  h: number,
+  params: VectorizeParams,
+): VectorizeRawOutput {
+  const t0 = performance.now();
+  const totalPixels = w * h;
+
+  // Detect real transparency and build a clean RGB-over-white buffer so halos don't turn black
+  let hasTransparency = false;
+  const opaqueMask = new Uint8Array(totalPixels);
+  const rgbOnWhite = new Uint8ClampedArray(raw.length);
+  for (let p = 0; p < totalPixels; p++) {
+    const i = p * 4;
+    const a = raw[i + 3];
+    if (a < 245) hasTransparency = true;
+    opaqueMask[p] = a >= 24 ? 1 : 0;
+
+    if (a >= 255) {
+      rgbOnWhite[i] = raw[i];
+      rgbOnWhite[i + 1] = raw[i + 1];
+      rgbOnWhite[i + 2] = raw[i + 2];
+    } else {
+      const alpha = a / 255;
+      rgbOnWhite[i] = Math.round(raw[i] * alpha + 255 * (1 - alpha));
+      rgbOnWhite[i + 1] = Math.round(raw[i + 1] * alpha + 255 * (1 - alpha));
+      rgbOnWhite[i + 2] = Math.round(raw[i + 2] * alpha + 255 * (1 - alpha));
+    }
+    rgbOnWhite[i + 3] = 255;
   }
-  if (params.smoothness > 0) {
-    filtered = applyBilateral(filtered, w, h, params.smoothness);
-  }
-  const filteredUrl = rgbaToDataUrl(filtered, w, h);
 
-  // Stage 2: Adaptive K-Means++ Quantization
-  const { labels, palette, preview: quantizedPreview } = quantizeColors(filtered, w, h, params.colors);
-  const quantizedUrl = rgbaToDataUrl(quantizedPreview, w, h);
-
-  // Stage 3: XDoG + Sobel Ink Extraction
+  // Stage 0: Compute color gradient & extract structural ink BEFORE destructive smoothing (Kuwahara)
+  const rawGrad = computeColorGradient(rgbOnWhite, w, h);
+  const inkInput =
+    params.mode === 'drawing' ? applyBilateral(rgbOnWhite, w, h, Math.min(20, params.smoothness)) : rgbOnWhite;
   const { mask: inkMask, preview: edgesPreview } = extractInkMask(
-    filtered,
+    inkInput,
     w,
     h,
     params.edgeThreshold,
     params.edgeStrength,
     params.mode,
+    rawGrad,
   );
-  const edgesUrl = rgbaToDataUrl(edgesPreview, w, h);
 
-  // Stage 4: Hierarchical Trace SOP -> SVG
+  // Clip ink outside transparent cutouts
+  if (hasTransparency) {
+    for (let p = 0; p < totalPixels; p++) {
+      if (opaqueMask[p] === 0) {
+        inkMask[p] = 0;
+        const pi = p * 4;
+        edgesPreview[pi] = 244;
+        edgesPreview[pi + 1] = 244;
+        edgesPreview[pi + 2] = 244;
+        edgesPreview[pi + 3] = 0;
+      }
+    }
+  }
+
+  // Stage 1: Level + Pre-Filter (Bilateral + optional Kuwahara TOP)
+  const satBoost = params.mode === 'drawing' ? 0.12 : 0.06;
+  let filtered = applyLevelAndSaturation(rgbOnWhite, params.contrast, satBoost);
+  if (params.smoothness > 0) {
+    filtered = applyBilateral(filtered, w, h, params.smoothness);
+  }
+  if (params.kuwaharaRadius > 0 && params.outputStyle !== 'lineart') {
+    filtered = applyKuwahara(filtered, w, h, params.kuwaharaRadius);
+  }
+
+  // Stage 2: Edge-Aware OKLab K-Means++ Quantization
+  const { labels, palette, preview: quantizedPreview } = quantizeColors(
+    filtered,
+    w,
+    h,
+    params.colors,
+    rawGrad,
+  );
+
+  // Preserve real alpha channel in stage previews
+  if (hasTransparency) {
+    for (let p = 0; p < totalPixels; p++) {
+      if (opaqueMask[p] === 0) {
+        const i = p * 4;
+        filtered[i + 3] = 0;
+        quantizedPreview[i + 3] = 0;
+      }
+    }
+  }
+
+  // Stage 3: Hierarchical Trace SOP -> SVG
   const pathElements: string[] = [];
   const wireframeElements: string[] = [];
   let pathCount = 0;
   let nodeCount = 0;
 
-  // Determine layer areas for largest-first back-to-front stacking (Layer Mix TOP style)
   const layerCounts = new Int32Array(palette.length);
-  for (let p = 0; p < labels.length; p++) {
-    layerCounts[labels[p]]++;
+  for (let p = 0; p < totalPixels; p++) {
+    if (!hasTransparency || opaqueMask[p] === 1) {
+      layerCounts[labels[p]]++;
+    }
   }
 
   const orderedLayers = palette
@@ -935,20 +1283,26 @@ export function vectorizeImage(image: HTMLImageElement, params: VectorizeParams)
   const exportPalette = orderedLayers.map((l) => l.hex);
 
   if (params.outputStyle !== 'lineart') {
-    // Dominant background rect prevents empty transparent corners when gap-sealing
-    if (orderedLayers.length > 0 && params.gapSeal) {
-      const bg = orderedLayers[0].hex;
-      pathElements.push(`<rect width="${w}" height="${h}" fill="${bg}" />`);
+    // Only emit an opaque background rect when the image itself is opaque
+    const useBgRect = orderedLayers.length > 0 && params.gapSeal && !hasTransparency;
+    if (useBgRect) {
+      pathElements.push(`<rect width="${w}" height="${h}" fill="${orderedLayers[0].hex}" />`);
     }
 
-    const maskBuf = new Uint8Array(w * h);
+    const maskBuf = new Uint8Array(totalPixels);
     for (let li = 0; li < orderedLayers.length; li++) {
       const layer = orderedLayers[li];
-      if (li === 0 && params.gapSeal) continue; // Covered by full background rect
+      if (li === 0 && useBgRect) continue;
 
       const targetIdx = layer.idx;
-      for (let p = 0; p < labels.length; p++) {
-        maskBuf[p] = labels[p] === targetIdx ? 1 : 0;
+      if (hasTransparency) {
+        for (let p = 0; p < totalPixels; p++) {
+          maskBuf[p] = opaqueMask[p] === 1 && labels[p] === targetIdx ? 1 : 0;
+        }
+      } else {
+        for (let p = 0; p < totalPixels; p++) {
+          maskBuf[p] = labels[p] === targetIdx ? 1 : 0;
+        }
       }
 
       const rawLoops = traceContours(maskBuf, w, h);
@@ -969,7 +1323,7 @@ export function vectorizeImage(image: HTMLImageElement, params: VectorizeParams)
       if (dParts.length > 0) {
         const combinedD = dParts.join(' ');
         const strokeAttr = params.gapSeal
-          ? ` stroke="${layer.hex}" stroke-width="0.65" stroke-linejoin="round"`
+          ? ` stroke="${layer.hex}" stroke-width="0.6" stroke-linejoin="round"`
           : '';
         pathElements.push(`<path d="${combinedD}" fill="${layer.hex}" fill-rule="evenodd"${strokeAttr} />`);
         wireframeElements.push(
@@ -980,13 +1334,19 @@ export function vectorizeImage(image: HTMLImageElement, params: VectorizeParams)
     }
   }
 
-  // Ink / XDoG Contour Overlay
+  // Structural XDoG / Sobel Contour Overlay
   if (params.outputStyle === 'lineart' || (params.outputStyle === 'color-ink' && params.edgeStrength > 0)) {
     const inkLoops = traceContours(inkMask, w, h);
     const inkParts: string[] = [];
-    const inkMinArea = params.outputStyle === 'lineart' ? Math.max(1.5, params.minArea * 0.4) : Math.max(2, params.minArea * 0.5);
-    const inkSimplify = Math.max(0.35, params.simplify * 0.72);
-    const inkOpacity = params.outputStyle === 'lineart' ? 1 : Math.min(0.95, 0.25 + (params.edgeStrength / 100) * 0.7);
+    const inkMinArea =
+      params.outputStyle === 'lineart'
+        ? Math.max(1.5, params.minArea * 0.35)
+        : Math.max(2, params.minArea * 0.45);
+    const inkSimplify = Math.max(0.32, params.simplify * 0.68);
+    const inkOpacity =
+      params.outputStyle === 'lineart'
+        ? 1
+        : Math.min(0.95, 0.22 + (params.edgeStrength / 100) * 0.73);
 
     for (let i = 0; i < inkLoops.length; i++) {
       if (polygonArea(inkLoops[i]) < inkMinArea) continue;
@@ -1000,7 +1360,7 @@ export function vectorizeImage(image: HTMLImageElement, params: VectorizeParams)
 
     if (inkParts.length > 0) {
       const dInk = inkParts.join(' ');
-      if (params.outputStyle === 'lineart') {
+      if (params.outputStyle === 'lineart' && !hasTransparency) {
         pathElements.push(`<rect width="${w}" height="${h}" fill="#F6F5F2" />`);
       }
       pathElements.push(
@@ -1016,7 +1376,7 @@ export function vectorizeImage(image: HTMLImageElement, params: VectorizeParams)
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" shape-rendering="geometricPrecision">\n  ${pathElements.join('\n  ')}\n</svg>`;
   const wireframeSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}">\n  <rect width="${w}" height="${h}" fill="#0D0E11" />\n  ${wireframeElements.join('\n  ')}\n</svg>`;
 
-  const byteSize = new Blob([svg]).size;
+  const byteSize = typeof Blob !== 'undefined' ? new Blob([svg]).size : svg.length;
   const durationMs = Math.round(performance.now() - t0);
 
   return {
@@ -1029,11 +1389,34 @@ export function vectorizeImage(image: HTMLImageElement, params: VectorizeParams)
     byteSize,
     durationMs,
     palette: exportPalette,
+    hasTransparency,
+    filteredRgba: filtered,
+    quantizedRgba: quantizedPreview,
+    edgesRgba: edgesPreview,
+  };
+}
+
+/**
+ * Synchronous convenience wrapper (fallback when Web Worker is unavailable).
+ */
+export function vectorizeImage(image: HTMLImageElement, params: VectorizeParams): VectorizeResult {
+  const { raw, w, h } = extractImagePixels(image, params.resolution);
+  const out = vectorizePixelData(raw, w, h, params);
+  return {
+    svg: out.svg,
+    wireframeSvg: out.wireframeSvg,
+    width: out.width,
+    height: out.height,
+    pathCount: out.pathCount,
+    nodeCount: out.nodeCount,
+    byteSize: out.byteSize,
+    durationMs: out.durationMs,
+    palette: out.palette,
     stages: {
-      original: originalUrl,
-      filtered: filteredUrl,
-      quantized: quantizedUrl,
-      edges: edgesUrl,
+      original: rgbaToDataUrl(raw, w, h),
+      filtered: rgbaToDataUrl(out.filteredRgba, w, h),
+      quantized: rgbaToDataUrl(out.quantizedRgba, w, h),
+      edges: rgbaToDataUrl(out.edgesRgba, w, h),
     },
   };
 }

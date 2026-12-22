@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, RotateCcw, Upload } from 'lucide-react';
 import {
+  extractImagePixels,
   PRESET_PARAMS,
+  rgbaToDataUrl,
   vectorizeImage,
   type OutputStyle,
   type PipelineStage,
@@ -9,6 +11,7 @@ import {
   type VectorizeResult,
   type VectorMode,
 } from './engine/vectorizer';
+import type { WorkerFailure, WorkerRequest, WorkerSuccess } from './engine/vectorizer.worker';
 import { CanvasStage } from './components/CanvasStage';
 import { PipelineStrip } from './components/PipelineStrip';
 import { GuideModal } from './components/GuideModal';
@@ -89,6 +92,9 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const objectUrlRef = useRef<string | null>(null);
   const debounceRef = useRef<number | null>(null);
+  const workerRef = useRef<Worker | null>(null);
+  const requestIdRef = useRef(0);
+  const pendingOriginalRef = useRef<Map<number, string>>(new Map());
 
   // Load HTMLImageElement whenever sourceUrl changes
   useEffect(() => {
@@ -121,23 +127,116 @@ export default function App() {
     };
   }, []);
 
-  // Run vectorization debounced so slider drags stay snappy
+  // Initialize dedicated Web Worker once so heavy filters/tracing never freeze the UI
+  useEffect(() => {
+    if (typeof Worker === 'undefined') return;
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL('./engine/vectorizer.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+    } catch {
+      return;
+    }
+
+    worker.onmessage = (event: MessageEvent<WorkerSuccess | WorkerFailure>) => {
+      const data = event.data;
+      const origUrl = pendingOriginalRef.current.get(data.id) || '';
+      pendingOriginalRef.current.delete(data.id);
+
+      // Ignore stale responses superseded by a newer slider drag
+      if (data.id !== requestIdRef.current) return;
+
+      if ('error' in data) {
+        setErrorMsg(data.error);
+        setIsProcessing(false);
+        return;
+      }
+
+      setResult({
+        svg: data.svg,
+        wireframeSvg: data.wireframeSvg,
+        width: data.width,
+        height: data.height,
+        pathCount: data.pathCount,
+        nodeCount: data.nodeCount,
+        byteSize: data.byteSize,
+        durationMs: data.durationMs,
+        palette: data.palette,
+        stages: {
+          original: origUrl,
+          filtered: rgbaToDataUrl(new Uint8ClampedArray(data.filteredBuffer), data.width, data.height),
+          quantized: rgbaToDataUrl(new Uint8ClampedArray(data.quantizedBuffer), data.width, data.height),
+          edges: rgbaToDataUrl(new Uint8ClampedArray(data.edgesBuffer), data.width, data.height),
+        },
+      });
+      setErrorMsg(null);
+      setIsProcessing(false);
+    };
+
+    worker.onerror = () => {
+      setErrorMsg('Erro inesperado no worker de vetorização.');
+      setIsProcessing(false);
+    };
+
+    workerRef.current = worker;
+    return () => {
+      worker.terminate();
+      workerRef.current = null;
+      pendingOriginalRef.current.clear();
+    };
+  }, []);
+
+  // Run vectorization debounced off the main thread so slider drags stay fluid
   useEffect(() => {
     if (!loadedImage) return;
     setIsProcessing(true);
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
 
     debounceRef.current = window.setTimeout(() => {
+      const reqId = ++requestIdRef.current;
+      const worker = workerRef.current;
+
+      if (worker) {
+        try {
+          const { raw, w, h } = extractImagePixels(loadedImage, params.resolution);
+          const origUrl = rgbaToDataUrl(raw, w, h);
+          pendingOriginalRef.current.set(reqId, origUrl);
+
+          const rawBuffer = raw.slice().buffer as ArrayBuffer;
+          const payload: WorkerRequest = {
+            id: reqId,
+            rawBuffer,
+            w,
+            h,
+            params,
+          };
+          worker.postMessage(payload, [rawBuffer]);
+        } catch (err) {
+          pendingOriginalRef.current.delete(reqId);
+          setErrorMsg(err instanceof Error ? err.message : 'Erro ao enviar imagem para vetorização.');
+          setIsProcessing(false);
+        }
+        return;
+      }
+
+      // Synchronous fallback if Web Worker is unavailable
       try {
         const out = vectorizeImage(loadedImage, params);
-        setResult(out);
-        setErrorMsg(null);
+        if (reqId === requestIdRef.current) {
+          setResult(out);
+          setErrorMsg(null);
+        }
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Erro ao processar a vetorização.');
+        if (reqId === requestIdRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Erro ao processar a vetorização.');
+        }
       } finally {
-        setIsProcessing(false);
+        if (reqId === requestIdRef.current) {
+          setIsProcessing(false);
+        }
       }
-    }, 90);
+    }, 140);
 
     return () => {
       if (debounceRef.current) window.clearTimeout(debounceRef.current);
